@@ -1,0 +1,33 @@
+# Local demo: Postgres, the API, and a fake merchant that receives webhooks.
+# The credentials below are for this local demo only.
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: app
+      POSTGRES_DB: installments
+    ports: ["5432:5432"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U app -d installments"]
+      interval: 2s
+      retries: 15
+
+  api:
+    build: .
+    environment:
+      DATABASE_URL: postgres://app:app@db:5432/installments?sslmode=disable
+      WEBHOOK_URL: http://merchant:9090/webhooks
+      WEBHOOK_SECRET: local-demo-only
+    ports: ["8080:8080"]
+    depends_on:
+      db:
+        condition: service_healthy
+      merchant:
+        condition: service_started
+
+  merchant:
+    build: .
+    entrypoint: ["/webhook-receiver"]
+    environment:
+      WEBHOOK_SECRET: local-demo-only
