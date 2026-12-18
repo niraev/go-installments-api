@@ -22,8 +22,8 @@ jobs:
     env:
       DATABASE_URL: postgres://app:app@localhost:5432/installments?sslmode=disable
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
       # No psql step: the tests apply the embedded migrations themselves.
@@ -35,6 +35,6 @@ jobs:
   docker:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Build image
         run: docker build -t go-installments-api .
