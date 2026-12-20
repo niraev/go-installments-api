@@ -7,6 +7,7 @@ package webhook
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -31,7 +32,7 @@ const (
 
 // Delivery settings.
 const (
-	MaxAttempts = 8                // then the event is marked dead
+	MaxAttempts = 8                // then the event is marked dead (Dispatcher.MaxAttempts overrides it)
 	BaseBackoff = 2 * time.Second  // 2s, 4s, 8s, ... between attempts
 	MaxBackoff  = 10 * time.Minute // backoff never grows past this
 	Lease       = 30 * time.Second // how long a claimed event is hidden from other workers
@@ -92,6 +93,8 @@ type Dispatcher struct {
 	Client *http.Client
 	Log    *slog.Logger
 	Now    func() time.Time
+
+	MaxAttempts int // 0 means the MaxAttempts constant
 }
 
 // Run delivers events every interval until ctx is cancelled.
@@ -132,7 +135,7 @@ func (d *Dispatcher) DeliverBatch(ctx context.Context) (int, error) {
 		}
 
 		attempts := e.Attempts + 1
-		giveUp := attempts >= MaxAttempts
+		giveUp := attempts >= cmp.Or(d.MaxAttempts, MaxAttempts)
 		retryAt := d.Now().Add(Backoff(attempts))
 		if err := d.Outbox.MarkFailed(ctx, e.ID, sendErr.Error(), retryAt, giveUp); err != nil {
 			return delivered, err

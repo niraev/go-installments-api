@@ -22,6 +22,8 @@ type memEvent struct {
 	status        string
 	nextAttemptAt time.Time
 	lastError     string
+	createdAt     time.Time
+	deliveredAt   *time.Time
 }
 
 func NewMemory() *Memory {
@@ -77,7 +79,7 @@ func (m *Memory) PayInstallment(_ context.Context, orderID string, seq int, at t
 func (m *Memory) addEvent(e Event, at time.Time) {
 	m.nextID++
 	e.ID = m.nextID
-	m.events = append(m.events, memEvent{Event: e, status: EventPending, nextAttemptAt: at})
+	m.events = append(m.events, memEvent{Event: e, status: EventPending, nextAttemptAt: at, createdAt: at.UTC()})
 }
 
 func (m *Memory) ClaimEvents(_ context.Context, now, leaseUntil time.Time, limit int) ([]Event, error) {
@@ -98,9 +100,11 @@ func (m *Memory) ClaimEvents(_ context.Context, now, leaseUntil time.Time, limit
 	return out, nil
 }
 
-func (m *Memory) MarkDelivered(_ context.Context, id int64, _ time.Time) error {
+func (m *Memory) MarkDelivered(_ context.Context, id int64, at time.Time) error {
 	return m.update(id, func(e *memEvent) {
 		e.status = EventDelivered
+		e.lastError = ""
+		e.deliveredAt = &at
 		e.Attempts++
 	})
 }

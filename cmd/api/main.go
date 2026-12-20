@@ -8,12 +8,15 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
 	"time"
 
 	_ "github.com/lib/pq"
 
 	"github.com/niraev/go-installments-api/internal/api"
+	"github.com/niraev/go-installments-api/internal/dashboard"
+	"github.com/niraev/go-installments-api/internal/metrics"
 	"github.com/niraev/go-installments-api/internal/store"
 	"github.com/niraev/go-installments-api/internal/webhook"
 	"github.com/niraev/go-installments-api/migrations"
@@ -31,6 +34,7 @@ func main() {
 	var st interface {
 		store.Store
 		store.Outbox
+		store.Reporting
 	} = store.NewMemory()
 	if url := os.Getenv("DATABASE_URL"); url != "" {
 		db, err := sql.Open("postgres", url)
@@ -69,14 +73,51 @@ func main() {
 			Log:    log,
 			Now:    time.Now,
 		}
+		if v := os.Getenv("WEBHOOK_MAX_ATTEMPTS"); v != "" {
+			n, err := strconv.Atoi(v)
+			if err != nil || n < 1 {
+				log.Error("WEBHOOK_MAX_ATTEMPTS must be a positive number")
+				os.Exit(1)
+			}
+			d.MaxAttempts = n
+		}
 		go d.Run(ctx, time.Second)
 		log.Info("webhook delivery enabled", "url", url)
+	}
+
+	mux := http.NewServeMux()
+	mux.Handle("/", api.New(st, log).Handler())
+
+	// The dashboard is off unless a password is set.
+	if password := os.Getenv("DASHBOARD_PASSWORD"); password != "" {
+		email, key := os.Getenv("DASHBOARD_EMAIL"), os.Getenv("DASHBOARD_SESSION_KEY")
+		if email == "" || len(key) < 32 {
+			log.Error("DASHBOARD_EMAIL and a DASHBOARD_SESSION_KEY of at least 32 characters are required with DASHBOARD_PASSWORD")
+			os.Exit(1)
+		}
+		d := &dashboard.Server{
+			Store: st, Email: email, Password: password, Key: []byte(key),
+			Secure: os.Getenv("DASHBOARD_INSECURE_COOKIE") != "true",
+			Log:    log, Now: time.Now,
+		}
+		mux.Handle("/dashboard/", d.Handler())
+		log.Info("dashboard enabled")
+	}
+
+	// Metrics get their own port, so they are never public by accident.
+	m := metrics.New()
+	m.Outbox(st.CountEvents)
+	if addr := os.Getenv("METRICS_ADDR"); addr != "" {
+		go func() {
+			srv := &http.Server{Addr: addr, Handler: m.Handler(), ReadHeaderTimeout: 5 * time.Second}
+			log.Error("metrics server", "err", srv.ListenAndServe())
+		}()
 	}
 
 	addr := ":" + envOr("PORT", "8080")
 	srv := &http.Server{
 		Addr:              addr,
-		Handler:           api.New(st, log).Handler(),
+		Handler:           m.Requests(mux),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 

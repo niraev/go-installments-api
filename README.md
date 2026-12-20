@@ -21,7 +21,10 @@ I built this while learning Go. I wanted it to handle the problems that come up 
 - **Two storage backends behind one interface.** The in-memory backend is for quick runs, Postgres is for real use. The same test suite runs against both.
 - **Production basics.** Migrations are embedded in the binary and applied on startup under an advisory lock. The API writes structured JSON logs (`log/slog`), shuts down gracefully and validates requests. The Docker image is a multi-stage, non-root distroless build. CI runs the tests with the race detector against a real Postgres.
 
-Only the standard library is used, plus the `lib/pq` Postgres driver. Routing uses Go 1.22+ `net/http` patterns.
+- **A back office for the dashboard.** Staff can list orders and webhook events, and send a dead webhook again. Lists use cursors instead of page numbers, so a new order arriving while you scroll can't shift the pages. The web page for it is [merchant-dashboard](https://github.com/niraev/merchant-dashboard).
+- **Metrics.** Prometheus can read request times and the number of pending and dead webhooks on a separate port. [payments-platform](https://github.com/niraev/payments-platform) runs this service on Kubernetes with alerts.
+
+There is no web framework and no ORM: routing uses Go 1.22+ `net/http` patterns. The only direct dependencies are the Postgres driver and the Prometheus client.
 
 ## How a payment flows
 
@@ -62,6 +65,17 @@ sequenceDiagram
 | `POST` | `/orders/{id}/installments/{seq}/pay` | Pay installment `seq` (1–4) |
 | `GET` | `/healthz` | Health check |
 
+The dashboard endpoints need a sign-in. They exist only when `DASHBOARD_PASSWORD` is set.
+
+| Method | Path | Description |
+|---|---|---|
+| `POST` | `/dashboard/login`, `/dashboard/logout` | Start or end a session (signed `HttpOnly` cookie, 8 hours) |
+| `GET` | `/dashboard/me` | Who is signed in |
+| `GET` | `/dashboard/summary` | Totals per currency, and webhooks by status |
+| `GET` | `/dashboard/orders`, `/dashboard/orders/{id}` | Orders, filtered by status or customer, with a cursor |
+| `GET` | `/dashboard/events` | Webhook log |
+| `POST` | `/dashboard/events/{id}/retry` | Send a dead webhook again |
+
 ```bash
 curl -X POST localhost:8080/orders \
   -H 'Idempotency-Key: 7f9c2e' \
@@ -94,7 +108,16 @@ Events: `order.created`, `installment.paid`, `order.completed`. The body is `{"t
 | `Webhook-Timestamp` | Unix seconds when it was sent |
 | `Webhook-Signature` | `v1=` + hex HMAC-SHA256 of `"{timestamp}.{body}"` with the shared secret |
 
-Set `WEBHOOK_URL` and `WEBHOOK_SECRET` to turn delivery on. Without them, events wait in the outbox.
+### Settings
+
+| Variable | |
+|---|---|
+| `DATABASE_URL` | Postgres. Without it, data is kept in memory |
+| `WEBHOOK_URL`, `WEBHOOK_SECRET` | Turn webhook delivery on. Without them, events wait in the outbox |
+| `WEBHOOK_MAX_ATTEMPTS` | Tries before an event is marked dead (default 8) |
+| `DASHBOARD_EMAIL`, `DASHBOARD_PASSWORD`, `DASHBOARD_SESSION_KEY` | Turn the dashboard endpoints on. The key needs at least 32 characters |
+| `DASHBOARD_INSECURE_COOKIE` | `true` allows the cookie without HTTPS, for localhost only |
+| `METRICS_ADDR` | Serve `/metrics` there, for example `:9100` |
 
 ## Run it
 
@@ -135,9 +158,11 @@ internal/plan/         splits a total into the installment schedule
 internal/store/        order model, outbox, in-memory and Postgres stores, shared test suite
 internal/webhook/      signing, verification, backoff and the delivery worker
 internal/api/          HTTP handlers, validation, request logging
+internal/dashboard/    sign-in and the endpoints for the merchant dashboard
+internal/metrics/      Prometheus metrics
 migrations/            SQL schema, embedded in the binary
 ```
 
 ## Not included yet
 
-This is a learning project, not a payment processor. It has no real card charges, authentication, late fees or refunds. Webhooks are sent in order within a batch, but a retried event can arrive after a newer one, so a merchant should use the order status in the body rather than arrival order. Those would be the next things to work on.
+This is a learning project, not a payment processor. It has no real card charges, late fees or refunds. Only the dashboard has a sign-in, with one account. The order endpoints are open, so they must stay on a private network. Webhooks are sent in order within a batch, but a retried event can arrive after a newer one, so a merchant should use the order status in the body rather than arrival order. Those would be the next things to work on.

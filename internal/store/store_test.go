@@ -18,6 +18,7 @@ import (
 type backend interface {
 	Store
 	Outbox
+	Reporting
 }
 
 // The same tests run against every backend.
@@ -89,6 +90,8 @@ func newOrder() Order {
 }
 
 func runSuite(t *testing.T, newStore func(*testing.T) backend) {
+	runReportingSuite(t, newStore)
+
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Microsecond)
 	later := now.Add(time.Hour)
@@ -276,6 +279,126 @@ func runSuite(t *testing.T, newStore func(*testing.T) backend) {
 			if n != 1 {
 				t.Fatalf("event %d claimed %d times", id, n)
 			}
+		}
+	})
+}
+
+func runReportingSuite(t *testing.T, newStore func(*testing.T) backend) {
+	ctx := context.Background()
+	base := time.Date(2026, 1, 1, 9, 0, 0, 0, time.UTC)
+
+	t.Run("order pages have no gaps or repeats", func(t *testing.T) {
+		s := newStore(t)
+		want := map[string]bool{}
+		for i := range 7 {
+			o := newOrder()
+			o.CreatedAt = base.Add(time.Duration(i/2) * time.Minute) // pairs share a time, so the id decides
+			want[o.ID] = true
+			s.CreateOrder(ctx, o, "")
+		}
+		q := OrderQuery{Limit: 3}
+		pages := 0
+		for {
+			orders, next, err := s.ListOrders(ctx, q)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, o := range orders {
+				if !want[o.ID] {
+					t.Fatalf("order %s came back twice", o.ID)
+				}
+				if len(o.Installments) != 4 || o.Installments[3].Seq != 4 {
+					t.Fatalf("installments missing or out of order: %+v", o.Installments)
+				}
+				delete(want, o.ID)
+			}
+			// A new order in the middle of paging must not move the pages.
+			o := newOrder()
+			o.CreatedAt = base.Add(time.Hour)
+			s.CreateOrder(ctx, o, "")
+			pages++
+			if next == "" {
+				break
+			}
+			q.Cursor = next
+		}
+		if len(want) != 0 || pages != 3 {
+			t.Fatalf("%d orders missing after %d pages", len(want), pages)
+		}
+	})
+
+	t.Run("order filters", func(t *testing.T) {
+		s := newStore(t)
+		o := newOrder()
+		o.CustomerID = "ada"
+		s.CreateOrder(ctx, o, "")
+		s.CreateOrder(ctx, newOrder(), "")
+		for seq := 1; seq <= 4; seq++ {
+			s.PayInstallment(ctx, o.ID, seq, base)
+		}
+		for _, q := range []OrderQuery{{CustomerID: "ada", Limit: 9}, {Status: StatusCompleted, Limit: 9}} {
+			got, _, err := s.ListOrders(ctx, q)
+			if err != nil || len(got) != 1 || got[0].ID != o.ID {
+				t.Fatalf("%+v: got %d orders, err %v", q, len(got), err)
+			}
+		}
+		if _, _, err := s.ListOrders(ctx, OrderQuery{Cursor: "nope", Limit: 1}); !errors.Is(err, ErrBadCursor) {
+			t.Fatalf("bad cursor: %v", err)
+		}
+	})
+
+	t.Run("event log and retry", func(t *testing.T) {
+		s := newStore(t)
+		s.CreateOrder(ctx, newOrder(), "")
+		s.CreateOrder(ctx, newOrder(), "")
+		events := claimAll(t, s, base.AddDate(1, 0, 0))
+		ok, dead := events[0].ID, events[1].ID
+		s.MarkDelivered(ctx, ok, base)
+		s.MarkFailed(ctx, dead, "HTTP 500", base, true)
+
+		page, next, err := s.ListEvents(ctx, EventQuery{Limit: 1})
+		if err != nil || len(page) != 1 || page[0].ID != dead || page[0].LastError != "HTTP 500" || next == "" {
+			t.Fatalf("first page: %+v next %q err %v", page, next, err)
+		}
+		page, next, _ = s.ListEvents(ctx, EventQuery{Limit: 1, Cursor: next})
+		if len(page) != 1 || page[0].ID != ok || page[0].DeliveredAt == nil || next != "" {
+			t.Fatalf("second page: %+v next %q", page, next)
+		}
+
+		if _, err := s.RetryEvent(ctx, ok, base); !errors.Is(err, ErrNotDead) {
+			t.Fatalf("retry a delivered event: %v", err)
+		}
+		if _, err := s.RetryEvent(ctx, 1<<40, base); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("retry an unknown event: %v", err)
+		}
+		e, err := s.RetryEvent(ctx, dead, base)
+		if err != nil || e.Status != EventPending || e.Attempts != 0 {
+			t.Fatalf("retry: %+v err %v", e, err)
+		}
+		if due := claimAll(t, s, base); len(due) != 1 || due[0].ID != dead {
+			t.Fatalf("retried event is not due: %+v", due)
+		}
+	})
+
+	t.Run("summary", func(t *testing.T) {
+		s := newStore(t)
+		usd, cad := newOrder(), newOrder() // due Jan 1, 15, 29 and Feb 12
+		cad.Currency = "CAD"
+		s.CreateOrder(ctx, usd, "")
+		s.CreateOrder(ctx, cad, "")
+		s.PayInstallment(ctx, usd.ID, 1, base)
+
+		got, err := s.Summary(ctx, time.Date(2026, 1, 29, 8, 0, 0, 0, time.UTC))
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := Summary{ActiveOrders: 2, Events: map[string]int{"pending": 3, "delivered": 0, "dead": 0},
+			Totals: []CurrencyTotal{
+				{"CAD", 10000, 0, 10000, 5000},
+				{"USD", 10000, 2500, 7500, 2500}, // due today is not overdue
+			}}
+		if fmt.Sprint(got) != fmt.Sprint(want) {
+			t.Fatalf("got  %+v\nwant %+v", got, want)
 		}
 	})
 }

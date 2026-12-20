@@ -19,7 +19,12 @@ services:
       DATABASE_URL: postgres://app:app@db:5432/installments?sslmode=disable
       WEBHOOK_URL: http://merchant:9090/webhooks
       WEBHOOK_SECRET: local-demo-only
-    ports: ["8080:8080"]
+      METRICS_ADDR: ":9100"
+      DASHBOARD_EMAIL: demo@example.com
+      DASHBOARD_PASSWORD: local-demo-only
+      DASHBOARD_SESSION_KEY: local-demo-only-local-demo-only-0000
+      DASHBOARD_INSECURE_COOKIE: "true" # localhost has no HTTPS
+    ports: ["8080:8080", "9100:9100"]
     depends_on:
       db:
         condition: service_healthy
